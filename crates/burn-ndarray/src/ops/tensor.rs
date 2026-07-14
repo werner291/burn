@@ -14,7 +14,9 @@ use super::{
 use crate::{
     NdArray, cast_to_dtype, cat_with_dtype, execute_with_int_dtype, tensor::NdArrayTensor,
 };
-use crate::{NdArrayDevice, SEED, execute_with_float_out_dtype, execute_with_int_out_dtype, slice};
+use crate::{
+    NdArrayDevice, execute_with_float_out_dtype, execute_with_int_out_dtype, slice, with_rng,
+};
 use crate::{
     SharedArray,
     element::{ExpElement, FloatNdArrayElement, IntNdArrayElement, QuantElement},
@@ -22,7 +24,6 @@ use crate::{
 use crate::{execute_with_float_dtype, ops::grid_sample::grid_sample_2d};
 
 // Workspace crates
-use crate::rand::get_seeded_rng;
 use burn_backend::{Distribution, FloatDType, Scalar};
 use burn_backend::{ElementConversion, Shape, TensorData, ops::FloatTensorOps};
 
@@ -64,19 +65,16 @@ where
         device: &NdArrayDevice,
         dtype: FloatDType,
     ) -> FloatTensor<Self> {
-        let mut seed = SEED.lock().unwrap();
-        let mut rng = seed.take().unwrap_or_else(get_seeded_rng);
-        let tensor = execute_with_float_out_dtype!(
-            dtype,
-            E,
-            Self::float_from_data(
-                TensorData::random::<E, _, _>(shape, distribution, &mut rng),
-                device,
+        with_rng(|rng| {
+            execute_with_float_out_dtype!(
+                dtype,
+                E,
+                Self::float_from_data(
+                    TensorData::random::<E, _, _>(shape, distribution, rng),
+                    device,
+                )
             )
-        );
-
-        *seed = Some(rng);
-        tensor
+        })
     }
 
     async fn float_into_data(tensor: FloatTensor<Self>) -> Result<TensorData, ExecutionError> {

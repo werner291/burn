@@ -1,4 +1,3 @@
-use crate::rand::NdArrayRng;
 use crate::{NdArrayQTensor, NdArrayTensor};
 use crate::{
     SharedArray,
@@ -10,11 +9,62 @@ use burn_backend::tensor::{BoolTensor, FloatTensor, IntTensor, QuantizedTensor};
 use burn_backend::{Backend, BackendTypes, DType, DeviceId, DeviceOps};
 use burn_ir::{BackendIr, HandleKind, TensorHandle};
 use burn_std::BoolStore;
-use burn_std::stub::Mutex;
 use core::marker::PhantomData;
-use rand::SeedableRng;
 
-pub(crate) static SEED: Mutex<Option<NdArrayRng>> = Mutex::new(None);
+pub(crate) use rng_store::{seed_rng, with_rng};
+
+/// Per-thread RNG storage for the ndarray backend's random ops.
+///
+/// The upstream design kept a single process-wide `static SEED: Mutex<Option<..>>`,
+/// so *every* random op in the process drew from one interleaved stream and
+/// `seed()` set that one global. Parallel work (including parallel `cargo test`)
+/// therefore shared and polluted each other's sequence, and a seed set on one
+/// thread silently affected another: reproducibility depended on global
+/// execution order, which is unacceptable for reproducible science.
+///
+/// On `std` each thread now owns an independent RNG: `seed()` seeds the calling
+/// thread only, and ndarray's random ops run synchronously on that same thread,
+/// so a seeded thread is deterministic regardless of what other threads do. On
+/// `no_std` there is effectively a single thread, so the original global (behind
+/// burn-std's stub `Mutex`) is retained.
+#[cfg(feature = "std")]
+mod rng_store {
+    use crate::rand::{NdArrayRng, get_seeded_rng};
+    use core::cell::RefCell;
+    use rand::SeedableRng;
+
+    thread_local! {
+        static RNG: RefCell<Option<NdArrayRng>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f` with the calling thread's RNG, lazily initialised from OS entropy.
+    pub(crate) fn with_rng<R>(f: impl FnOnce(&mut NdArrayRng) -> R) -> R {
+        RNG.with(|cell| f(cell.borrow_mut().get_or_insert_with(get_seeded_rng)))
+    }
+
+    /// Seed the calling thread's RNG.
+    pub(crate) fn seed_rng(seed: u64) {
+        RNG.with(|cell| *cell.borrow_mut() = Some(NdArrayRng::seed_from_u64(seed)));
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod rng_store {
+    use crate::rand::{NdArrayRng, get_seeded_rng};
+    use burn_std::stub::Mutex;
+    use rand::SeedableRng;
+
+    static RNG: Mutex<Option<NdArrayRng>> = Mutex::new(None);
+
+    pub(crate) fn with_rng<R>(f: impl FnOnce(&mut NdArrayRng) -> R) -> R {
+        let mut guard = RNG.lock().unwrap();
+        f(guard.get_or_insert_with(get_seeded_rng))
+    }
+
+    pub(crate) fn seed_rng(seed: u64) {
+        *RNG.lock().unwrap() = Some(NdArrayRng::seed_from_u64(seed));
+    }
+}
 
 /// The device type for the ndarray backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -86,9 +136,8 @@ where
     }
 
     fn seed(_device: &Self::Device, seed: u64) {
-        let rng = NdArrayRng::seed_from_u64(seed);
-        let mut seed = SEED.lock().unwrap();
-        *seed = Some(rng);
+        // Seeds the calling thread's RNG only; see `rng_store` above.
+        seed_rng(seed);
     }
 
     fn dtype_usage(_device: &Self::Device, dtype: DType) -> burn_backend::DTypeUsageSet {
